@@ -289,7 +289,7 @@ def prepare_user32():
 
 
 VK_F9 = 0x78
-APP_VERSION = "v1.3.2"
+APP_VERSION = "v1.4"
 
 
 def drain_hotkeys(user32) -> None:
@@ -492,6 +492,7 @@ class App:
         self.file_info_var = tk.StringVar(value="尚未选择文件")
         self.status_var = tk.StringVar(value="准备就绪。")
         self.progress_var = tk.StringVar(value="0%")
+        self.quick_hint_on = False
 
         shell = tk.Frame(root, bg=self.BG, padx=24, pady=18)
         shell.pack(fill="both", expand=True)
@@ -506,7 +507,7 @@ class App:
             fg=self.TEXT, bg=self.BG,
         ).pack(anchor="w")
         tk.Label(
-            titles, text="拖拽文件到窗口 · 切到目标窗口 · 自动敲字", font=(self.FONT, 8),
+            titles, text="拖文件或粘贴文本 · 切到目标窗口 · 自动敲字", font=(self.FONT, 8),
             fg=self.DIM, bg=self.BG,
         ).pack(anchor="w")
         tk.Label(
@@ -538,6 +539,20 @@ class App:
             fg=self.DIM, bg=self.BG, anchor="w",
         )
         self.file_info_label.pack(fill="x", pady=(6, 0))
+
+        self.quick_box = tk.Frame(shell, bg=self.FIELD)
+        self.quick_box.pack(fill="x", pady=(6, 0))
+        self.quick_text = tk.Text(
+            self.quick_box, height=1, width=1, wrap="word", font=(self.FONT, 9),
+            fg=self.TEXT, bg=self.FIELD, insertbackground=self.TEXT,
+            relief="flat", bd=0, highlightthickness=0, padx=12, pady=6,
+            selectbackground="#24507F", selectforeground=self.TEXT,
+        )
+        self.quick_text.pack(fill="x")
+        self.quick_text.tag_configure("hint", foreground=self.DIM)
+        self.quick_text.bind("<FocusIn>", lambda _event: self.focus_quick(True))
+        self.quick_text.bind("<FocusOut>", lambda _event: self.focus_quick(False))
+        self.show_quick_hint()
 
         controls = tk.Frame(shell, bg=self.BG)
         controls.pack(fill="x", pady=(13, 0))
@@ -599,6 +614,7 @@ class App:
         )
         self.status_label.pack(fill="x", pady=(9, 0))
 
+        self.root.bind_all("<Control-v>", self.paste_clipboard)
         self.root.after(100, self.poll_events)
         self.root.after(200, self.enable_file_drop)
         if default_file.is_file():
@@ -778,12 +794,82 @@ class App:
         self.file_info_label.configure(fg=self.MUTED)
         self.set_status("准备就绪。")
 
+    QUICK_HINT = "临时文本：点这里或 Ctrl+V 粘贴，优先于文件"
+
+    def show_quick_hint(self) -> None:
+        if self.quick_hint_on:
+            return
+        self.quick_text.configure(state="normal")
+        self.quick_text.delete("1.0", "end")
+        self.quick_text.insert("1.0", self.QUICK_HINT)
+        self.quick_text.tag_add("hint", "1.0", "end")
+        self.quick_hint_on = True
+
+    def hide_quick_hint(self) -> None:
+        if not self.quick_hint_on:
+            return
+        self.quick_text.configure(state="normal")
+        self.quick_text.delete("1.0", "end")
+        self.quick_hint_on = False
+
+    def quick_content(self) -> str:
+        if self.quick_hint_on:
+            return ""
+        text = self.quick_text.get("1.0", "end-1c")
+        return text.replace("\r\n", "\n").replace("\r", "\n")
+
+    def clear_quick_text(self) -> None:
+        self.hide_quick_hint()
+        self.quick_text.configure(height=1)
+        self.show_quick_hint()
+
+    def focus_quick(self, active: bool) -> None:
+        if active:
+            self.hide_quick_hint()
+            self.quick_text.configure(height=4)
+            return
+        if not self.quick_content().strip():
+            self.quick_text.configure(height=1)
+            self.show_quick_hint()
+
+    def paste_clipboard(self, _event=None):
+        if self.running:
+            return "break"
+        if self.root.focus_get() is self.path_entry:
+            return None  # let the path entry keep its own paste
+        try:
+            pasted = self.root.clipboard_get()
+        except tk.TclError:
+            self.set_status("剪贴板里没有文本。", "error")
+            return "break"
+        if not pasted:
+            return "break"
+        self.hide_quick_hint()
+        if str(self.quick_text.cget("state")) == "normal":
+            self.quick_text.insert("insert", pasted)
+        self.quick_text.configure(height=4)
+        self.quick_text.focus_set()
+        self.set_status(f"已粘贴 {len(pasted):,} 个字符，将按文本输入。", "normal")
+        return "break"
+
+    def source_payload(self) -> tuple[str, str]:
+        typed = self.quick_content()
+        if typed.strip():
+            if "\x00" in typed:
+                raise ValueError("文本包含 NUL 字符，不能作为输入。")
+            return typed, f"文本 · {len(typed):,} 个字符"
+        if not self.path_var.get().strip().strip('"'):
+            raise ValueError("没有可输入的内容：请选择文件，或在上方临时文本框里粘贴。")
+        content = self.read_content()
+        name = Path(self.path_var.get().strip().strip('"')).name
+        return content, f"文件 · {name} · {len(content):,} 个字符"
+
     def set_running(self, running: bool) -> None:
         self.running = running
         state = "disabled" if running else "normal"
         for widget in (
             self.path_entry, self.browse_button, self.delay_entry,
-            self.countdown_entry, *self.mode_buttons,
+            self.countdown_entry, self.quick_text, *self.mode_buttons,
         ):
             widget.configure(state=state)
         self.stop_button.configure(state="normal" if running else "disabled")
@@ -846,7 +932,7 @@ class App:
         if self.running:
             return
         try:
-            content = self.read_content()
+            content, source_label = self.source_payload()
             mode = self.mode_var.get()
             validate_input_mode(content, mode)
             delay = float(self.delay_var.get())
@@ -867,7 +953,7 @@ class App:
         self.pause_event.clear()
         drain_hotkeys(ctypes.windll.user32)
         log(
-            f"start file={self.path_var.get()!r} mode={self.mode_var.get()} "
+            f"start source={source_label!r} mode={self.mode_var.get()} "
             f"delay={self.delay_var.get()} countdown={self.countdown_var.get()} "
             f"chars={len(content)}"
         )
@@ -998,6 +1084,7 @@ class App:
             self.set_status("拖进来的是文件夹，请拖入具体文件。", "error")
             return
         self.path_var.set(files[0])
+        self.clear_quick_text()
         self.load_file_info()
         if len(files) > 1:
             self.set_status(
